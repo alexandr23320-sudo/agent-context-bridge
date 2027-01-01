@@ -117,3 +117,58 @@ class HandoffTests(unittest.TestCase):
     def test_duplicate(self):
         self.config(["README.md", "README.md"])
         self.assertEqual(self.cli("check")[0], 2)
+
+    def test_snapshot_contains_no_document_body(self):
+        rc, _, _ = self.cli("snapshot", "--output", "baseline.json")
+        self.assertEqual(rc, 0)
+        raw = (self.root / "baseline.json").read_text()
+        snapshot = json.loads(raw)
+        self.assertEqual(snapshot["version"], 1)
+        self.assertEqual(snapshot["files"][0]["path"], "README.md")
+        self.assertRegex(snapshot["files"][0]["sha256"], r"^[0-9a-f]{64}$")
+        self.assertNotIn("Safe context.", raw)
+
+    def test_snapshot_does_not_overwrite(self):
+        self.write("baseline.json", "keep")
+        self.assertEqual(self.cli("snapshot", "--output", "baseline.json")[0], 2)
+        self.assertEqual((self.root / "baseline.json").read_text(), "keep")
+
+    def test_diff_reports_changed_added_and_removed(self):
+        self.write("same.md", "same")
+        self.write("removed.md", "old")
+        self.config(["removed.md", "same.md", "README.md"])
+        self.assertEqual(self.cli("snapshot", "--output", "baseline.json")[0], 0)
+        self.write("README.md", "changed")
+        (self.root / "removed.md").unlink()
+        self.write("added.md", "new")
+        self.config(["README.md", "added.md", "same.md"])
+        rc, out, _ = self.cli("diff", "--baseline", "baseline.json")
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out), {
+            "added": ["added.md"], "removed": ["removed.md"],
+            "changed": ["README.md"], "unchanged": ["same.md"]
+        })
+
+    def test_diff_blocks_malformed_and_duplicate_baselines(self):
+        for bad in (
+            {"version": True, "files": []},
+            {"version": 1, "files": [{"path": "README.md", "sha256": "not-a-digest"}]},
+            {"version": 1, "files": [{"path": "README.md", "sha256": "a" * 64}] * 2},
+            {"version": 1, "files": [{"path": "../private.md", "sha256": "a" * 64}]},
+        ):
+            with self.subTest(bad=bad):
+                self.write("baseline.json", json.dumps(bad))
+                self.assertEqual(self.cli("diff", "--baseline", "baseline.json")[0], 2)
+
+    def test_diff_rejects_baseline_path_traversal(self):
+        self.assertEqual(self.cli("diff", "--baseline", "../baseline.json")[0], 2)
+
+    def test_snapshot_and_diff_block_sensitive_sources(self):
+        self.assertEqual(self.cli("snapshot", "--output", "baseline.json")[0], 0)
+        secret = "ghp_" + "Z" * 32
+        self.write("README.md", secret)
+        for args in (("snapshot", "--output", "new.json"), ("diff", "--baseline", "baseline.json")):
+            rc, out, err = self.cli(*args)
+            self.assertEqual(rc, 2)
+            self.assertNotIn(secret, out + err)
+        self.assertFalse((self.root / "new.json").exists())

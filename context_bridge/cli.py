@@ -54,7 +54,7 @@ def read_bytes_bounded(path: Path, limit: int) -> bytes:
         raise BridgeError("file exceeds size limit")
     return data
 
-def safe_path(root: Path, name: str) -> Path:
+def path_parts(name: str) -> list[str]:
     if not isinstance(name, str) or not name or "\\" in name or ":" in name:
         raise BridgeError("use a project-relative POSIX path")
     parts = name.split("/")
@@ -64,8 +64,11 @@ def safe_path(root: Path, name: str) -> Path:
         raise BridgeError("private or hidden path")
     if PurePosixPath(name).suffix.casefold() not in ALLOWED_SUFFIXES:
         raise BridgeError("only reviewable text documents are supported")
+    return parts
+
+def safe_path(root: Path, name: str) -> Path:
     current = root
-    for part in parts:
+    for part in path_parts(name):
         current = current / part
         if current.is_symlink():
             raise BridgeError("symlinks are not allowed")
@@ -96,6 +99,47 @@ def load_config(root: Path, config: str) -> list[str]:
     if len(set(includes)) != len(includes):
         raise BridgeError("duplicate include paths")
     return includes
+
+def manifest(entries: list[Entry]) -> dict:
+    """Return only filenames and byte digests, never document contents."""
+    return {"version": 1, "files": [{"path": e.path, "sha256": e.sha256} for e in entries]}
+
+def load_manifest(root: Path, name: str) -> dict[str, str]:
+    # A baseline must be an explicitly named, non-hidden JSON file at the root.
+    if name != Path(name).name or name.startswith(".") or not name.endswith(".json") or any(c in name for c in ("\\", ":")):
+        raise BridgeError("baseline must be a non-hidden JSON file in the project root")
+    path = root / name
+    if path.is_symlink():
+        raise BridgeError("baseline symlinks are not allowed")
+    try:
+        data = json.loads(read_bytes_bounded(path, MAX_FILE_BYTES).decode("utf-8"))
+    except (ValueError, UnicodeError) as exc:
+        raise BridgeError("invalid UTF-8 JSON baseline") from exc
+    if not isinstance(data, dict) or set(data) != {"version", "files"} or type(data.get("version")) is not int or data["version"] != 1:
+        raise BridgeError("expected version 1 baseline manifest")
+    files = data["files"]
+    if not isinstance(files, list) or not 1 <= len(files) <= MAX_FILES:
+        raise BridgeError(f"baseline must include 1–{MAX_FILES} entries")
+    result = {}
+    for entry in files:
+        if not isinstance(entry, dict) or set(entry) != {"path", "sha256"}:
+            raise BridgeError("invalid baseline entry")
+        name, digest = entry["path"], entry["sha256"]
+        path_parts(name)  # Validate old names without requiring the files to remain present.
+        if name in result or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise BridgeError("duplicate path or invalid baseline digest")
+        result[name] = digest
+    return result
+
+def compare_manifest(previous: dict[str, str], entries: list[Entry]) -> dict:
+    current = {entry.path: entry.sha256 for entry in entries}
+    shared = previous.keys() & current.keys()
+    return {
+        "added": sorted(current.keys() - previous.keys()),
+        "removed": sorted(previous.keys() - current.keys()),
+        "changed": sorted(name for name in shared if previous[name] != current[name]),
+        "unchanged": sorted(name for name in shared if previous[name] == current[name]),
+    }
 
 def inspect(root: Path, include: list[str], max_chars: int) -> tuple[list[Entry], list[dict]]:
     entries, rejected = [], []
@@ -148,12 +192,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", type=Path, default=Path.cwd(), help="project directory")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init", help="create an editable allowlist, without reading other files")
-    for command in ("check", "pack"):
-        p = sub.add_parser(command, help="inspect allowlist" if command == "check" else "write a local Markdown handoff")
+    commands = {
+        "check": "inspect allowlist",
+        "pack": "write a local Markdown handoff",
+        "snapshot": "save a local JSON source manifest without document contents",
+        "diff": "compare current approved documents with a saved local manifest",
+    }
+    for command, help_text in commands.items():
+        p = sub.add_parser(command, help=help_text)
         p.add_argument("--config", default=CONFIG)
         p.add_argument("--max-chars", type=int, default=MAX_CHARS)
-        if command == "pack":
+        if command in {"pack", "snapshot"}:
             p.add_argument("--output", type=Path, required=True, help="new output file; existing files are never overwritten")
+        if command == "diff":
+            p.add_argument("--baseline", required=True, help="non-hidden JSON baseline in the project root")
     args = parser.parse_args(argv)
     try:
         root = args.root.resolve(strict=True)
@@ -174,12 +226,19 @@ def main(argv: list[str] | None = None) -> int:
         body = render(entries)
         if args.command == "check":
             print(json.dumps({"status": "ready-for-human-review", "files": [e.path for e in entries], "characters": len(body)}, ensure_ascii=False, indent=2))
+        elif args.command == "diff":
+            baseline = load_manifest(root, args.baseline)
+            print(json.dumps(compare_manifest(baseline, entries), ensure_ascii=False, indent=2))
         else:
             out = args.output
             if not out.is_absolute():
                 out = root / out
-            output_once(out, body)
-            print("Created local handoff. Review it manually before sharing.")
+            if args.command == "snapshot":
+                output_once(out, json.dumps(manifest(entries), ensure_ascii=False, indent=2) + "\n")
+                print("Created local manifest. Paths may disclose information; review before sharing.")
+            else:
+                output_once(out, body)
+                print("Created local handoff. Review it manually before sharing.")
         return 0
     except (BridgeError, OSError) as exc:
         print("Error: " + (str(exc) if isinstance(exc, BridgeError) else "project directory unavailable"), file=sys.stderr)

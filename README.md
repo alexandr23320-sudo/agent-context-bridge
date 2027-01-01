@@ -4,7 +4,7 @@ A small, local-first command-line utility for transferring selected project cont
 
 Unlike AGENTS.md, which holds standing project guidance, this tool packages a task-specific snapshot (current decisions, rejected alternatives, blockers, and next steps) for a human to review before handing work to another agent. It complements existing project instructions rather than replacing them.
 
-**Status:** version 0.1.0, early prototype. No production or security certification, no claims of adoption. No network calls and no runtime dependencies. Python 3.10+.
+**Status:** version 0.2.0, early prototype. No production or security certification, no claims of adoption. No network calls and no runtime dependencies. Python 3.10+.
 
 ## Quick start
 
@@ -31,6 +31,23 @@ Configuration:
 ```json
 {"version": 1, "include": ["README.md", "docs/decisions.md", "docs/next.md"]}
 ```
+
+## Compare handoff revisions
+
+Use a digest-only baseline to find which explicitly selected documents changed before the next handoff:
+
+```sh
+python -m context_bridge --root example snapshot --output baseline.json
+# Edit the selected notes or the allowlist.
+python -m context_bridge --root example diff --baseline baseline.json
+```
+
+The comparison lists added, removed, changed, and unchanged paths in deterministic JSON.
+Changed means the original source bytes differ, including line-ending changes.
+Neither command emits document content; filenames and hashes can still disclose information.
+Keep the baseline JSON in the project root, and review it before sharing.
+Both commands apply the same allowlist validation and sensitive-data checks as `pack`.
+A removed path means it is no longer in the active allowlist; a missing still-selected file blocks the comparison.
 
 ## Design principles
 
@@ -59,7 +76,7 @@ The examples are fictional; please do not file issues with real credentials or p
 
 - Document a cross-agent handoff convention with richer but optional status metadata.
 - Improve test coverage on Windows and macOS.
-- Add a human-readable diff between two locally generated manifests.
+- Improve the digest-only comparison with an optional human-readable display.
 - Collect reproducible user feedback before expanding beyond documentation handoffs.
 
 ## License
